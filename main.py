@@ -142,6 +142,17 @@ def check_body_text(title: str, body: str) -> str:
     return (title + " " + body).lower()
 
 
+async def _safe_text(page, selector: str, default: str) -> str:
+    """Inner text of the first match, or default when nothing matches."""
+    try:
+        el = await page.query_selector(selector)
+        if el is None:
+            return default
+        return (await el.inner_text()).strip() or default
+    except Exception:
+        return default
+
+
 # ---------------------------------------------------------------------------
 # Reddit scraper (Playwright-based, reads full comment context)
 # ---------------------------------------------------------------------------
@@ -175,7 +186,9 @@ class RedditScraper:
 
     async def _scrape_subreddit(self, context, subreddit: str) -> List[Dict[str, Any]]:
         """Scrape a subreddit and extract security-relevant posts."""
+        subreddit = subreddit.removeprefix("r/")
         url = f"https://www.reddit.com/r/{subreddit}/new/"
+        results: List[Dict[str, Any]] = []
         page = await context.new_page()
         await page.goto(url, wait_until="networkidle")
 
@@ -222,28 +235,16 @@ class RedditScraper:
                     await asyncio.sleep(1)
 
                 # Extract title
-                title = await page.eval_on_selector(
-                    "h1._eYtD2XCVGHZRB6EkRAOxX, .PostTitle-title",
-                    "e => e?.innerText?.trim() ?? ''",
-                ) or ""
+                title = await _safe_text(page, "h1._eYtD2XCVGHZRB6EkRAOxX, .PostTitle-title", "")
 
                 # Extract author
-                author = await page.eval_on_selector(
-                    ".._1pwFCtXGpU6JgJT9KTa3SA, .AuthorNames-link",
-                    "e => e?.innerText?.trim() ?? 'unknown'",
-                ) or "unknown"
+                author = await _safe_text(page, "._1pwFCtXGpU6JgJT9KTa3SA, .AuthorNames-link", "unknown")
 
                 # Extract score
-                score = await page.eval_on_selector(
-                    "._1lRlLjZ3PxZd98gNJ_5c1O, .Score__score",
-                    "e => e?.innerText?.trim() ?? '0'",
-                ) or "0"
+                score = await _safe_text(page, "._1lRlLjZ3PxZd98gNJ_5c1O, .Score__score", "0")
 
                 # Extract comment count
-                comment_count_raw = await page.eval_on_selector(
-                    "._1OsuX38p6q4POkH56UOZR9, .CommentFooter__comment-count",
-                    "e => e?.innerText?.trim() ?? '0'",
-                ) or "0"
+                comment_count_raw = await _safe_text(page, "._1OsuX38p6q4POkH56UOZR9, .CommentFooter__comment-count", "0")
                 comment_count = int(re.search(r"(\d+)", comment_count_raw).group(1)) if re.search(r"(\d+)", comment_count_raw) else 0
 
                 # Skip if 50+ comments (saturated)
@@ -252,10 +253,7 @@ class RedditScraper:
                     continue
 
                 # Extract selftext/body
-                body = await page.eval_on_selector(
-                    ".sc-jj8f3w-0.hrcyXn, .RichTextJSONWrapper",
-                    "e => e?.innerText?.trim() ?? ''",
-                ) or ""
+                body = await _safe_text(page, ".sc-jj8f3w-0.hrcyXn, .RichTextJSONWrapper", "")
 
                 # Check security keywords in title + body
                 check = check_body_text(title, body)
@@ -274,7 +272,7 @@ class RedditScraper:
                 # Extract first few comments for context
                 comments_preview = []
                 comment_elements = await page.query_selector_all(
-                    ".comment .richtext, .comment .markdown, .comment . . ."
+                    ".comment .richtext, .comment .markdown"
                 )
                 for ce in comment_elements[:5]:
                     try:
@@ -298,15 +296,11 @@ class RedditScraper:
                 })
 
                 mark_seen(self.conn, "reddit", post_id, full_url)
-                await page.close()
 
             except Exception as e:
                 log_error(f"Error processing Reddit post {post_id}: {e}")
-                try:
-                    await page.close()
-                except Exception:
-                    pass
 
+        await page.close()
         return results
 
 # ---------------------------------------------------------------------------
@@ -348,7 +342,7 @@ class IndieHackersScraper:
                     "    price: price ? price.innerText.trim() : '',"
                     "    tags: tagEls ? [].slice.call(tagEls).map(t => t.innerText.trim()) : []"
                     "  };"
-                    ")",
+                    "})",
                 )
 
                 await page.close()
@@ -359,7 +353,7 @@ class IndieHackersScraper:
                         desc = prod.get("desc", "") or ""
                         check = (title + " " + desc).lower()
 
-                        has_security = any(kw in check for kw in self.security_keywords)
+                        has_security = any(kw.lower() in check for kw in self.security_keywords)
                         has_revenue = any(word in check for word in [
                             "mrr", "revenue", "monthly", "saas", "launch",
                             "funded", "investment"
@@ -418,7 +412,7 @@ class ProductHuntScraper:
                     "    tagline: tagline ? tagline.innerText.trim() : '',"
                     "    comments_text: comments ? comments.innerText.trim() : '0'"
                     "  };"
-                    ")",
+                    "})",
                 )
 
                 await page.close()
@@ -432,7 +426,7 @@ class ProductHuntScraper:
 
                         check = (title + " " + tagline).lower()
 
-                        has_security = any(kw in check for kw in self.security_keywords)
+                        has_security = any(kw.lower() in check for kw in self.security_keywords)
                         has_stack = any(s in check for s in ["supabase", "firebase", "lovable", "bolt"])
 
                         if not has_security and not has_stack:
