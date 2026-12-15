@@ -31,6 +31,29 @@ logger = logging.getLogger("outreach-agent")
 log_info = logger.info
 log_error = logger.error
 
+DEBUG_HTML_CHARS = int(os.getenv("DEBUG_HTML_CHARS", "3000"))
+
+
+async def debug_page(page, label: str, response=None, selectors: Optional[List[str]] = None):
+    """Debug: log requested/final URL, HTTP status, title, selector match counts and an HTML snippet."""
+    try:
+        status = response.status if response is not None else "n/a"
+        title = await page.title()
+        html = await page.content()
+        log_info(f"[DEBUG {label}] final_url={page.url} status={status} title={title!r} html_len={len(html)}")
+        for sel in selectors or []:
+            try:
+                n = await page.eval_on_selector_all(sel, "els => els.length")
+            except Exception as e:
+                n = f"error: {e}"
+            log_info(f"[DEBUG {label}] selector {sel!r} matches={n}")
+        snippet = re.sub(r"\s+", " ", html[:DEBUG_HTML_CHARS])
+        log_info(f"[DEBUG {label}] html[:{DEBUG_HTML_CHARS}]={snippet}")
+        body = await page.evaluate("document.body ? document.body.innerText.slice(0, 1000) : ''")
+        log_info(f"[DEBUG {label}] body_text[:1000]={re.sub(chr(10)+'+', ' | ', body)}")
+    except Exception as e:
+        log_error(f"[DEBUG {label}] failed to dump page: {e}")
+
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
@@ -190,7 +213,9 @@ class RedditScraper:
         url = f"https://www.reddit.com/r/{subreddit}/new/"
         results: List[Dict[str, Any]] = []
         page = await context.new_page()
-        await page.goto(url, wait_until="networkidle")
+        log_info(f"[DEBUG reddit] GET {url}")
+        response = await page.goto(url, wait_until="networkidle")
+        await debug_page(page, f"reddit r/{subreddit}", response, ["a[data-event-action='view post']", "a[href*='/comments/']", "shreddit-post"])
 
         # Scroll to load more posts
         for _ in range(4):
@@ -203,6 +228,7 @@ class RedditScraper:
             "els => els.map(e => e.getAttribute('href'))",
         )
 
+        log_info(f"[DEBUG reddit] r/{subreddit}: {len(post_links)} post links extracted, sample={post_links[:3]}")
         seen_urls_in_this_run = set()
         for link in post_links:
             if not link:
@@ -227,7 +253,9 @@ class RedditScraper:
 
             # Visit the post page
             try:
-                await page.goto(full_url, wait_until="networkidle")
+                log_info(f"[DEBUG reddit] GET {full_url}")
+                post_resp = await page.goto(full_url, wait_until="networkidle")
+                await debug_page(page, f"reddit post {post_id}", post_resp, ["h1", ".PostTitle-title", ".RichTextJSONWrapper"])
 
                 # Scroll to load comments
                 for _ in range(5):
@@ -323,7 +351,9 @@ class IndieHackersScraper:
             context = await browser.new_context()
             try:
                 page = await context.new_page()
-                await page.goto("https://www.indiehackers.com/products?sort=newest", wait_until="networkidle")
+                log_info("[DEBUG indiehackers] GET https://www.indiehackers.com/products?sort=newest")
+                ih_resp = await page.goto("https://www.indiehackers.com/products?sort=newest", wait_until="networkidle")
+                await debug_page(page, "indiehackers", ih_resp, [".ProductList-item", ".product-card", "h3"])
 
                 for _ in range(6):
                     await page.evaluate("window.scrollBy(0, document.body.scrollHeight)")
@@ -345,6 +375,7 @@ class IndieHackersScraper:
                     "})",
                 )
 
+                log_info(f"[DEBUG indiehackers] {len(products)} products extracted, sample={products[:2]}")
                 await page.close()
 
                 for prod in products:
@@ -396,7 +427,9 @@ class ProductHuntScraper:
             context = await browser.new_context()
             try:
                 page = await context.new_page()
-                await page.goto("https://www.producthunt.com/", wait_until="networkidle")
+                log_info("[DEBUG producthunt] GET https://www.producthunt.com/")
+                ph_resp = await page.goto("https://www.producthunt.com/", wait_until="networkidle")
+                await debug_page(page, "producthunt", ph_resp, [".Post", ".post-card", "h3"])
 
                 await page.evaluate("window.scrollBy(0, document.body.scrollHeight * 2)")
                 await asyncio.sleep(2)
@@ -415,6 +448,7 @@ class ProductHuntScraper:
                     "})",
                 )
 
+                log_info(f"[DEBUG producthunt] {len(posts)} posts extracted, sample={posts[:2]}")
                 await page.close()
 
                 for post in posts:
